@@ -290,114 +290,51 @@ latest complete frame pair instead of an old queue.
 rpi360 record calibration-result.json capture.r360.mp4 --duration 60
 ```
 
-Recording uses Picamera2 only. There is no OpenCV camera fallback. The output is
-atomically finalized with:
-
-- camera 0 H.264 as track ID 1;
-- camera 1 H.264 as track ID 2;
-- compact `rpi360` metadata;
-- the complete `rpi360_calibration_result` JSON and diagnostics.
-
-Preview performance does not change the raw recording path. Inspect the result:
+Picamera2 captures the two fisheye views. RPI360 uses FFmpeg to mux both
+H.264 tracks into one `.r360.mp4` file with the calibration used at capture
+time. You can inspect and play the file without a separate calibration file.
 
 ```bash
 rpi360 inspect capture.r360.mp4
 rpi360 play capture.r360.mp4
 ```
 
-`Player.mp4()` always uses the calibration embedded in the MP4. It does not
-accept an external calibration JSON.
-
 ## Reading calibration from an RPI360 MP4
 
-This description of `.r360.mp4` schema version 1 is available under the
-[MIT License](LICENSE). The [three sample recordings](assets/README.md) use
-[CC BY 4.0](LICENSE-MEDIA).
-
-### Locate the calibration
-
-The calibration applies to the whole movie. The two H.264 tracks contain
-the original fisheye images. The MP4 stores the calibration separately in
-`moov/udta/meta`, where the `hdlr` handler type is `mdta`.
-
-1. In the `keys` box, look up `rpi360` and `rpi360_calibration_result`
-   in the `mdta` namespace. Count all keys from 1, including unrelated keys.
-2. In the sibling `ilst` box, match each item's four-byte box type to that
-   position as a big-endian integer. Key order can vary between files.
-3. Inside each item, read the `data` box. Its payload starts with a four-byte
-   type indicator (1 for UTF-8) and a four-byte locale (0 in the samples).
-   Decode the remaining bytes as a UTF-8 JSON object.
-
-The **`rpi360`** object contains `schema_version`, `streams` and `calibration`.
-It is sufficient for playback. For each of `camera_0` and `camera_1`, match
-`streams.<camera>.track_id` to the video track's `tkhd.track_ID` regardless
-of track order. Each stream also gives the encoded `width` and `height` in
-pixels and `fps` in frames per second. Use MP4 presentation timestamps for
-playback timing.
-
-The **`rpi360_calibration_result`** object repeats the calibration at full
-precision and adds `calibration_state` and `diagnostics`. Older files may
-contain only `rpi360`. When both tags are present, reject conflicting
-calibration values. The [format reference](docs/media-format.md) shows
-both JSON structures.
-
-### Interpret the lens and rig parameters
-
-`calibration.camera_0` and `calibration.camera_1` each describe one lens.
-
-| Field | Meaning |
-| --- | --- |
-| `width`, `height` | Image dimensions in pixels at which the intrinsics were measured. |
-| `K` | Intrinsic matrix stored as three rows `[[fx, skew, cx], [0, fy, cy], [0, 0, 1]]`. Focal lengths, skew and principal point are in pixels, with the origin at the top left. |
-| `D` | Four dimensionless OpenCV fisheye coefficients `[k1, k2, k3, k4]`. For an angle θ in radians from the optical axis, the distorted radius is `θ (1 + k1 θ² + k2 θ⁴ + k3 θ⁶ + k4 θ⁸)`. |
-| `fisheye_fov_deg` | Full angular coverage of the lens in degrees. A 210° lens accepts rays up to 105° from its optical axis. |
-
-For an uncropped image, multiply the first row of `K` by the decoded width
-divided by the calibration width. Scale the second row by the corresponding
-height ratio. In all three samples, the calibration is 1640 × 1232 and the
-tracks are 3280 × 2464, so both rows double at native resolution. The
-distortion coefficients, lens coverage and rotation stay the same.
-
-**Camera rotation.** Use column vectors with +X right, +Y down and +Z along
-each lens's forward optical axis. The three rows of
-`calibration.R_cam1_to_cam0` form a dimensionless rotation matrix `R`.
-The `ray_cam1` in the [calibration definition](docs/calibration.md#2-rig-rotation)
-already includes the back-to-back mount rotation `M = diag(1, -1, -1)`.
-Starting from a raw camera 1 ray, apply `M` once, then `R` to express it in
-camera 0 coordinates. Thus `ray0 = R × M × ray1_raw`. For inverse sampling,
-`ray1_raw = M × transpose(R) × ray0`.
-
-As a check, camera 1's optical axis `[0, 0, 1]` maps to approximately
-`[0.023946, 0.063440, -0.997698]` in camera 0 coordinates in all three
-samples. The negative Z component reflects the opposing lenses.
-
-### Example metadata
-
-The sample `rpi360` object below uses rounded values for readability. Use
-the full precision in the file for projection.
-
-```json
-{
-  "schema_version": 1,
-  "streams": {
-    "camera_0": {"track_id": 1, "width": 3280, "height": 2464, "fps": 21.0},
-    "camera_1": {"track_id": 2, "width": 3280, "height": 2464, "fps": 21.0}
-  },
-  "calibration": {
-    "camera_0": {"width": 1640, "height": 1232, "K": [[338.01, 0.0, 875.31], [0.0, 338.03, 611.58], [0.0, 0.0, 1.0]], "D": [0.0961, -0.0234, -0.0053, 0.0012], "fisheye_fov_deg": 210.0},
-    "camera_1": {"width": 1640, "height": 1232, "K": [[336.96, 0.0, 810.89], [0.0, 336.80, 623.99], [0.0, 0.0, 1.0]], "D": [0.0962, -0.0238, -0.0046, 0.0008], "fisheye_fov_deg": 210.0},
-    "R_cam1_to_cam0": [[-0.9997, 0.0065, -0.0239], [-0.0049, -0.9980, -0.0634], [-0.0243, -0.0633, 0.9977]]
-  }
-}
-```
-
-To inspect both tags without installing RPI360, run `ffprobe` from the
-repository root. Each value under `format.tags` is a JSON string to parse.
+RPI360 passes the calibration to FFmpeg as UTF-8 JSON strings using
+`-metadata`. With `-movflags use_metadata_tags`, FFmpeg stores them as
+movie-level `mdta` tags in `moov/udta/meta`. For a direct MP4 reader, each
+name's one-based index in `keys` identifies the matching `ilst` item.
+Its `data` payload contains the JSON after the four-byte type and four-byte locale.
 
 ```bash
 ffprobe -v error -show_entries format_tags=rpi360,rpi360_calibration_result \
   -of json assets/samples/lake.r360.mp4
 ```
+
+Parse `format.tags.rpi360` as JSON. In schema version 1, match
+`streams.camera_0.track_id` and `streams.camera_1.track_id` to MP4 track IDs
+(1 and 2 in the samples), regardless of stream order. The optional
+`rpi360_calibration_result` tag repeats the calibration and adds diagnostics.
+
+Each lens has an entry under `calibration.camera_0` or `calibration.camera_1`.
+
+| Field | Meaning |
+| --- | --- |
+| `width`, `height` | Calibration image size in pixels. The samples use 1640 × 1232 for calibration and 3280 × 2464 for each video track. |
+| `K` | Intrinsics in pixels, stored as rows `[[fx, skew, cx], [0, fy, cy], [0, 0, 1]]`. For an uncropped resize, scale the first two rows by the width and height ratios respectively. |
+| `D` | Four dimensionless OpenCV fisheye coefficients `[k1, k2, k3, k4]` applied to angles in radians. |
+| `fisheye_fov_deg` | Full lens field of view in degrees (210° in the samples). |
+
+`calibration.R_cam1_to_cam0` is a 3 × 3 rotation matrix stored by row.
+Use column vectors with +X right, +Y down and +Z forward. To express a raw
+camera 1 ray in camera 0 coordinates, apply the fixed back-to-back mount
+rotation once, then the stored rotation.
+`ray0 = R_cam1_to_cam0 × diag(1, -1, -1) × ray1_raw`.
+
+See the [JSON examples](docs/media-format.md). This specification uses the
+[MIT License](LICENSE). The [sample clips](assets/README.md) use
+[CC BY 4.0](LICENSE-MEDIA).
 
 ## Minimal Player API
 
