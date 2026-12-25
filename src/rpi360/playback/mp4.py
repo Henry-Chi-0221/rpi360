@@ -28,6 +28,7 @@ from ..common.metadata import (
     _run,
     _run_json,
     calibration_from_metadata,
+    ffmpeg_sync_args,
     find_camera_tracks,
     probe_media,
     read_r360_metadata,
@@ -311,8 +312,9 @@ class _TrackDecoder:
         if self.index >= len(self.timestamps):
             return
         timestamp = self.timestamps[self.index]
+        ffmpeg = require_executable("ffmpeg")
         command = [
-            require_executable("ffmpeg"),
+            ffmpeg,
             "-v",
             "error",
             "-i",
@@ -323,8 +325,7 @@ class _TrackDecoder:
             "0:{}".format(int(self.descriptor["stream_index"])),
             "-an",
             "-sn",
-            "-vsync",
-            "0",
+            *ffmpeg_sync_args(ffmpeg, "passthrough"),
         ]
         if self.output_size is not None:
             command.extend(

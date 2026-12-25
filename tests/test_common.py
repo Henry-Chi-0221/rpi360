@@ -1,13 +1,17 @@
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 from rpi360 import MetadataError
 from rpi360.common.metadata import (
+    _run_json,
     calibration_from_metadata,
+    ffmpeg_sync_args,
     find_camera_tracks,
     read_r360_metadata,
     write_r360_metadata,
@@ -20,6 +24,30 @@ HAS_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is n
 
 
 class CommonTests(unittest.TestCase):
+    def test_frame_timing_options_across_ffmpeg_builds(self):
+        # FFmpeg 4 exposes only vsync. Transitional releases expose both.
+        for binary, options, playback, export in (
+            ("old", b"-vsync method", ("-vsync", "0"), ("-vsync", "1")),
+            (
+                "both",
+                b"-vsync method\n-fps_mode[:<stream_spec>] mode",
+                ("-fps_mode", "passthrough"),
+                ("-fps_mode", "cfr"),
+            ),
+            (
+                "new",
+                b"-fps_mode[:<stream_spec>] mode",
+                ("-fps_mode", "passthrough"),
+                ("-fps_mode", "cfr"),
+            ),
+        ):
+            help_output = subprocess.CompletedProcess([], 0, options, b"")
+            with self.subTest(binary=binary), patch(
+                "rpi360.common.metadata._run", return_value=help_output
+            ):
+                self.assertEqual(ffmpeg_sync_args(binary, "passthrough"), playback)
+                self.assertEqual(ffmpeg_sync_args(binary, "cfr"), export)
+
     def test_rejects_reflection_as_rotation(self):
         with self.assertRaisesRegex(ValueError, "determinant"):
             validate_rotation_matrix(np.diag([1.0, 1.0, -1.0]))
@@ -39,11 +67,31 @@ class CommonTests(unittest.TestCase):
             np.testing.assert_allclose(restored.R_cam1_to_cam0, expected.R_cam1_to_cam0)
 
     @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe are required")
+    def test_legacy_ffprobe_resolves_reversed_cameras_without_stream_ids(self):
+        def omit_ids(command):
+            result = _run_json(command)
+            for stream in result.get("streams", []):
+                stream.pop("id", None)
+            return result
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recording.r360.mp4"
+            make_dual_track_recording(path, reverse_camera_mapping=True)
+            with patch("rpi360.common.metadata._run_json", side_effect=omit_ids):
+                tracks = find_camera_tracks(path)
+                self.assertEqual(tracks["camera_0"]["index"], 1)
+                self.assertEqual(tracks["camera_1"]["index"], 0)
+                # A nonexistent ID must not silently select the other lens.
+                metadata = read_r360_metadata(path)
+                metadata["streams"]["camera_0"]["track_id"] = 42
+                write_r360_metadata(path, metadata)
+                with self.assertRaisesRegex(MetadataError, "not present"):
+                    find_camera_tracks(path)
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe are required")
     def test_missing_metadata_has_clear_error(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "ordinary.mp4"
-            import subprocess
-
             subprocess.run(
                 [
                     "ffmpeg",

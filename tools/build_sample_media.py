@@ -10,6 +10,7 @@ from pathlib import Path
 
 from rpi360.common.metadata import (
     calibration_profile_from_result,
+    ffmpeg_sync_args,
     load_calibration_result,
     probe_media,
     require_executable,
@@ -39,9 +40,10 @@ def encode_track(source: Path, output: Path) -> None:
             "of at least 1920x1080".format(source, width, height)
         )
     selection = "select=between(n\\,105\\,230),setpts=N/(21*TB)"
+    ffmpeg = require_executable("ffmpeg")
     subprocess.run(
         [
-            require_executable("ffmpeg"),
+            ffmpeg,
             "-v",
             "error",
             "-y",
@@ -54,8 +56,7 @@ def encode_track(source: Path, output: Path) -> None:
             "126",
             "-r",
             "21",
-            "-fps_mode",
-            "cfr",
+            *ffmpeg_sync_args(ffmpeg, "cfr"),
             "-c:v",
             "libx264",
             "-preset",

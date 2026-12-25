@@ -8,15 +8,18 @@ import os
 import shutil
 import subprocess
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 from typing import (
     Any,
     Dict,
     Iterable,
+    Literal,
     Mapping,
     MutableMapping,
     Optional,
     Sequence,
+    Tuple,
     Union,
 )
 
@@ -73,13 +76,35 @@ def _run_json(command: Sequence[str]) -> Dict[str, Any]:
         raise ExternalToolError("external tool returned invalid JSON") from exc
 
 
+@lru_cache(maxsize=8)
+def _ffmpeg_sync_option(executable: str) -> str:
+    """Probe once per binary. FFmpeg 4 lacks -fps_mode and 9 removed -vsync."""
+    help_text = _run([executable, "-hide_banner", "-h", "long"])
+    lines = (help_text.stdout + b"\n" + help_text.stderr).splitlines()
+    options = {line.split()[0].split(b"[")[0] for line in lines if line.strip()}
+    for option in ("-fps_mode", "-vsync"):
+        if option.encode() in options:
+            return option
+    raise ExternalToolError(f"{executable} supports neither -fps_mode nor -vsync")
+
+
+def ffmpeg_sync_args(
+    executable: str, mode: Literal["passthrough", "cfr"]
+) -> Tuple[str, str]:
+    option = _ffmpeg_sync_option(executable)
+    if option == "-fps_mode":
+        return option, mode
+    return option, {"passthrough": "0", "cfr": "1"}[mode]
+
+
 def probe_media(path: PathLike) -> Dict[str, Any]:
     media_path = Path(path)
     if not media_path.is_file():
         raise FileNotFoundError(str(media_path))
-    return _run_json(
+    ffprobe = require_executable("ffprobe")
+    probe = _run_json(
         [
-            require_executable("ffprobe"),
+            ffprobe,
             "-v",
             "error",
             "-show_streams",
@@ -89,6 +114,44 @@ def probe_media(path: PathLike) -> Dict[str, Any]:
             str(media_path),
         ]
     )
+    if any(
+        s.get("codec_type") == "video" and "id" not in s
+        for s in probe.get("streams", [])
+    ):
+        _recover_track_ids(probe, media_path, ffprobe)
+    return probe
+
+
+def _recover_track_ids(probe: Dict[str, Any], path: Path, ffprobe: str) -> None:
+    """Older ffprobe omits MP4 IDs in JSON but can still select streams by ID."""
+    videos = {
+        stream["index"]: stream
+        for stream in probe.get("streams", [])
+        if stream.get("codec_type") == "video" and "id" not in stream
+    }
+    # The muxer assigns IDs 1 and 2 before embedding the camera mapping.
+    # Verify each ID against ffprobe, even for a newly muxed file.
+    track_ids = (1, 2)
+    if _tag_value(_combined_tags(probe), R360_METADATA_TAG) is not None:
+        streams = read_r360_metadata(path, media_probe=probe)["streams"]
+        track_ids = (streams["camera_0"]["track_id"], streams["camera_1"]["track_id"])
+    for track_id in track_ids:
+        selected = _run_json(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                f"i:{track_id}",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "json",
+                str(path),
+            ]
+        ).get("streams", [])
+        if len(selected) == 1 and selected[0]["index"] in videos:
+            videos[selected[0]["index"]]["id"] = hex(track_id)
 
 
 def _parse_track_id(value: Any) -> int:
@@ -252,13 +315,7 @@ def read_r360_metadata(
     media_probe: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     probe = dict(media_probe) if media_probe is not None else probe_media(path)
-    tags: MutableMapping[str, Any] = {}
-    tags.update(probe.get("format", {}).get("tags", {}) or {})
-    for stream in probe.get("streams", []):
-        for key, value in (stream.get("tags", {}) or {}).items():
-            tags.setdefault(key, value)
-
-    raw = _tag_value(tags, R360_METADATA_TAG)
+    raw = _tag_value(_combined_tags(probe), R360_METADATA_TAG)
     if raw is None:
         raise MetadataError(
             "{} does not contain the required {!r} MP4 metadata tag".format(
@@ -484,8 +541,7 @@ def save_calibration_result(
     return _atomic_write_json(path, normalized, overwrite=overwrite)
 
 
-def _combined_tags(path: PathLike) -> MutableMapping[str, Any]:
-    probe = probe_media(path)
+def _combined_tags(probe: Mapping[str, Any]) -> MutableMapping[str, Any]:
     tags: MutableMapping[str, Any] = {}
     tags.update(probe.get("format", {}).get("tags", {}) or {})
     for stream in probe.get("streams", []):
@@ -536,7 +592,7 @@ def read_embedded_calibration_result(
     """Read the full tag, or synthesize a compatible result for legacy MP4s."""
     metadata = dict(r360_metadata or read_r360_metadata(path))
     legacy_profile = calibration_from_metadata(metadata)
-    raw = _tag_value(_combined_tags(path), CALIBRATION_RESULT_TAG)
+    raw = _tag_value(_combined_tags(probe_media(path)), CALIBRATION_RESULT_TAG)
     if raw is None:
         return calibration_result_from_profile(
             legacy_profile, {"source": "legacy-rpi360-tag"}
@@ -647,6 +703,7 @@ __all__ = [
     "calibration_profile_from_result",
     "calibration_result_from_profile",
     "calibration_to_metadata",
+    "ffmpeg_sync_args",
     "find_camera_tracks",
     "load_calibration_document",
     "load_calibration_result",
