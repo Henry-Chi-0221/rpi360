@@ -11,7 +11,8 @@ raw cameras, per-camera equirectangular maps, a blended panorama, perspective
 views, stereographic views, and tiny-planet effects.
 
 This repository contains three small calibrated recordings, so desktop playback
-works immediately without Raspberry Pi hardware.
+works immediately without Raspberry Pi hardware. To build a reader, see
+[Reading calibration from an RPI360 MP4](#reading-calibration-from-an-rpi360-mp4).
 
 ## How the system fits together
 
@@ -307,7 +308,73 @@ rpi360 play capture.r360.mp4
 `Player.mp4()` always uses the calibration embedded in the MP4. It does not
 accept an external calibration JSON.
 
-The compact `rpi360` tag has this core JSON shape:
+## Reading calibration from an RPI360 MP4
+
+This description of `.r360.mp4` schema version 1 is available under the
+[MIT License](LICENSE). The [three sample recordings](assets/README.md) use
+[CC BY 4.0](LICENSE-MEDIA).
+
+### Locate the calibration
+
+The calibration applies to the whole movie. The two H.264 tracks contain
+the original fisheye images. The MP4 stores the calibration separately in
+`moov/udta/meta`, where the `hdlr` handler type is `mdta`.
+
+1. In the `keys` box, look up `rpi360` and `rpi360_calibration_result`
+   in the `mdta` namespace. Count all keys from 1, including unrelated keys.
+2. In the sibling `ilst` box, match each item's four-byte box type to that
+   position as a big-endian integer. Key order can vary between files.
+3. Inside each item, read the `data` box. Its payload starts with a four-byte
+   type indicator (1 for UTF-8) and a four-byte locale (0 in the samples).
+   Decode the remaining bytes as a UTF-8 JSON object.
+
+The **`rpi360`** object contains `schema_version`, `streams` and `calibration`.
+It is sufficient for playback. For each of `camera_0` and `camera_1`, match
+`streams.<camera>.track_id` to the video track's `tkhd.track_ID` regardless
+of track order. Each stream also gives the encoded `width` and `height` in
+pixels and `fps` in frames per second. Use MP4 presentation timestamps for
+playback timing.
+
+The **`rpi360_calibration_result`** object repeats the calibration at full
+precision and adds `calibration_state` and `diagnostics`. Older files may
+contain only `rpi360`. When both tags are present, reject conflicting
+calibration values. The [format reference](docs/media-format.md) shows
+both JSON structures.
+
+### Interpret the lens and rig parameters
+
+`calibration.camera_0` and `calibration.camera_1` each describe one lens.
+
+| Field | Meaning |
+| --- | --- |
+| `width`, `height` | Image dimensions in pixels at which the intrinsics were measured. |
+| `K` | Intrinsic matrix stored as three rows `[[fx, skew, cx], [0, fy, cy], [0, 0, 1]]`. Focal lengths, skew and principal point are in pixels, with the origin at the top left. |
+| `D` | Four dimensionless OpenCV fisheye coefficients `[k1, k2, k3, k4]`. For an angle θ in radians from the optical axis, the distorted radius is `θ (1 + k1 θ² + k2 θ⁴ + k3 θ⁶ + k4 θ⁸)`. |
+| `fisheye_fov_deg` | Full angular coverage of the lens in degrees. A 210° lens accepts rays up to 105° from its optical axis. |
+
+For an uncropped image, multiply the first row of `K` by the decoded width
+divided by the calibration width. Scale the second row by the corresponding
+height ratio. In all three samples, the calibration is 1640 × 1232 and the
+tracks are 3280 × 2464, so both rows double at native resolution. The
+distortion coefficients, lens coverage and rotation stay the same.
+
+**Camera rotation.** Use column vectors with +X right, +Y down and +Z along
+each lens's forward optical axis. The three rows of
+`calibration.R_cam1_to_cam0` form a dimensionless rotation matrix `R`.
+The `ray_cam1` in the [calibration definition](docs/calibration.md#2-rig-rotation)
+already includes the back-to-back mount rotation `M = diag(1, -1, -1)`.
+Starting from a raw camera 1 ray, apply `M` once, then `R` to express it in
+camera 0 coordinates. Thus `ray0 = R × M × ray1_raw`. For inverse sampling,
+`ray1_raw = M × transpose(R) × ray0`.
+
+As a check, camera 1's optical axis `[0, 0, 1]` maps to approximately
+`[0.023946, 0.063440, -0.997698]` in camera 0 coordinates in all three
+samples. The negative Z component reflects the opposing lenses.
+
+### Example metadata
+
+The sample `rpi360` object below uses rounded values for readability. Use
+the full precision in the file for projection.
 
 ```json
 {
@@ -324,10 +391,13 @@ The compact `rpi360` tag has this core JSON shape:
 }
 ```
 
-`rpi360_calibration_result` repeats the exact, unrounded calibration and adds
-`calibration_state` plus intrinsic and rig diagnostics. See the complete
-[MP4 JSON contract](docs/media-format.md), or use `rpi360 inspect INPUT.mp4` to
-print the actual stored values without abbreviation.
+To inspect both tags without installing RPI360, run `ffprobe` from the
+repository root. Each value under `format.tags` is a JSON string to parse.
+
+```bash
+ffprobe -v error -show_entries format_tags=rpi360,rpi360_calibration_result \
+  -of json assets/samples/lake.r360.mp4
+```
 
 ## Minimal Player API
 
